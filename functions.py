@@ -1,14 +1,39 @@
 import numpy as np
 import agama
+from scipy.optimize import brentq, minimize
+from scipy.special import gammainc
 
-'''Define functions to calculate score and resonant frequency'''
+"""Resonance statistic A(omega), peak finding, potential family and response-surface fit.
+
+Method (December 2026):
+  * Angles and frequencies come from orbit integration for every star (no Staeckel approximation).
+  * A(omega) is the kernel-weighted mean of s = sin[l theta_r + m (theta_phi - phi)], times a fixed sign eta
+    for each resonance sample (signed statistic; valid for samples within ~20 deg of the Sun's azimuth).
+  * Peaks are located at the highest interior local maximum of A (centroid of its top 20%).
+  * Potential: fixed axisymmetric baryons + a spherical halo, parametrised by v_c(R_sun), v_c(R_outer = 20 kpc)
+    and one shape parameter. Two halo families (keyword halo=...):
+      'nfw'      NFW x exp[-(r/r_t)^2]; shape parameter x = R_outer / r_t (the default; December 2026 fits)
+      'einasto'  rho ~ exp{-(2/alpha) [(r/r_-2)^alpha - 1]}; shape parameter log10(alpha). alpha ~ 0.17 is a
+                 standard cold-dark-matter halo, alpha ~ 0.25 is indistinguishable from NFW over 8-30 kpc, and
+                 alpha ~ 1 gives the steeply declining ('cored Einasto') rotation curves.
+  * Fit: peaks are measured in a set of potentials (Sobol design), a quadratic surface in the three parameters
+    is fitted to each peak (and to each bootstrap replicate), and the likelihood is
+        log L = -1/2 sum_k { [omega_k(theta) - Omega_b]^2 / sigma_k(theta)^2 + log(2 pi sigma_k(theta)^2) }.
+The previous version (debiased modulus statistic, CR-OLR gap likelihood on a regular grid) is kept in
+functions_before_response_surface.py.
+"""
+
+OMEGA_GRID = np.arange(12, 45.001, 0.05)      # default omega grid: low enough for OLR peaks far below the CR
+
+
+"""Score, resonant frequency and A(omega)"""
 
 def score(ang, phi, l, m=2):
-    Theta = l*ang[:,0] + m*(ang[:,2] - phi)
-    return np.exp(1j * m * phi) * np.sin(Theta)
+    """s = sin[l theta_r + m (theta_phi - phi)]: odd under v_R -> -v_R, zero at pericentre and apocentre."""
+    return np.sin(l*ang[:, 0] + m*(ang[:, 2] - phi))
 
 def Omega_res(freq, l, m=2):
-    return freq[:,2] + freq[:,0] * l/m
+    return freq[:, 2] + freq[:, 0] * l/m
 
 def make_kernel(omega, w=1.0, dbin=0.02):
     """Precompute bin edges and the (n_omega x n_bins) Gaussian kernel matrix. Reuse for every call."""
@@ -18,7 +43,11 @@ def make_kernel(omega, w=1.0, dbin=0.02):
     return dict(edges=edges, nb=len(centres), Kmat=Kmat, Kmat2=Kmat**2)
 
 def asymmetry_binned(Om_res, s, kern, weights=None):
-    """Returns (A_deb, A_raw, S, sumK) using a precomputed kernel from make_kernel()."""
+    """Signed statistic A = sum(K s) / sum(K) using a precomputed kernel from make_kernel().
+
+    Returns (A, S, sumK): A before the sign eta is applied, its significance S = sum(K s) / sqrt(sum(K^2 s^2)),
+    and the kernel-weighted number of stars. A phase-mixed sample has zero mean A, so no noise term is subtracted.
+    """
     ok = np.isfinite(Om_res) & np.isfinite(s)
     Om_res, s = Om_res[ok], s[ok]
     wt = np.ones(len(s)) if weights is None else weights[ok]
@@ -26,82 +55,245 @@ def asymmetry_binned(Om_res, s, kern, weights=None):
     inside = (idx >= 0) & (idx < kern['nb'])
     idx, s, wt = idx[inside], s[inside], wt[inside]
     nb = kern['nb']
-    B  = np.bincount(idx, (wt*s).real, nb) + 1j*np.bincount(idx, (wt*s).imag, nb)
-    B1 = np.bincount(idx, wt, nb)
-    B2 = np.bincount(idx, wt**2*np.abs(s)**2, nb)
-    num, sumK, noise = np.abs(kern['Kmat'] @ B), kern['Kmat'] @ B1, kern['Kmat2'] @ B2
-    A_deb = (num**2 - noise)/sumK**2
-    return A_deb, num/sumK, num/np.sqrt(noise), sumK
+    num   = kern['Kmat'] @ np.bincount(idx, wt*s, nb)
+    sumK  = kern['Kmat'] @ np.bincount(idx, wt, nb)
+    noise = kern['Kmat2'] @ np.bincount(idx, wt**2*s**2, nb)
+    return num/np.maximum(sumK, 1e-12), num/np.sqrt(np.maximum(noise, 1e-300)), sumK
 
 
-def find_omega_peak(ang, freq, phi, l, m=2, omega_grid=np.arange(12, 45.001, 0.02),
-                    w=1.0, N_bootstrap=100, nmin=100, rng=None):
-    """Peak of the debiased A(omega). Returns (peak, peak_err, A_deb, A_lo, A_hi, S, sumK)."""
+def locate_peak(A, omega_grid, ok, fallback=True, top=0.8):
+    """Peak of A within the boolean mask ok: the highest interior local maximum, refined to the centroid of
+    the contiguous region around it where A exceeds `top` times the maximum.
+    If there is no interior maximum: the largest value in the mask (fallback=True) or NaN."""
+    idx = np.flatnonzero(ok)
+    if len(idx) < 3:
+        return np.nan
+    B = np.where(ok, A, -np.inf)
+    loc = [k for k in idx[1:-1] if B[k] > B[k-1] and B[k] >= B[k+1]]
+    if not loc and not fallback:
+        return np.nan
+    k = max(loc, key=lambda q: B[q]) if loc else idx[np.argmax(B[idx])]
+    a = b = k
+    while a > idx[0] and B[a-1] > top*B[k] and B[a-1] <= B[a]:
+        a -= 1
+    while b < idx[-1] and B[b+1] > top*B[k] and B[b+1] <= B[b]:
+        b += 1
+    return (omega_grid[a:b+1]*A[a:b+1]).sum()/A[a:b+1].sum()
+
+
+def _search_mask(window, omega_grid, sumK, nmin):
+    """Where to look for a peak: a fixed (lo, hi) window, None (whole grid), or 'stars' (frequencies holding
+    at least 40% of the maximum smoothed star count, for resonances whose position moves a lot)."""
+    ok = sumK >= nmin
+    if isinstance(window, str):
+        return ok & (sumK >= 0.4*sumK.max()) & (omega_grid >= omega_grid[0] + 0.5) & (omega_grid <= omega_grid[-1] - 0.5), False
+    if window is not None:
+        ok = ok & (omega_grid >= window[0]) & (omega_grid <= window[1])
+    return ok, True
+
+
+def find_omega_peak(ang, freq, phi, l, m=2, eta=1, omega_grid=np.arange(12, 45.001, 0.02),
+                    w=1.0, N_bootstrap=100, nmin=100, window=None, rng=None):
+    """A(omega) = eta * sum(K s)/sum(K) for one resonance and the position of its peak.
+
+    eta     +1 if the resonant stars near the Sun move inward (s > 0), -1 if outward (e.g. corotation at high L_z)
+    window  (lo, hi) range of omega searched for the peak, None for the whole grid, or 'stars'
+    Returns (peak, peak_err, A, A_lo, A_hi, S, sumK); A_lo, A_hi are the 16th and 84th bootstrap percentiles.
+    """
     s  = score(ang, phi, l, m=m)
     Om = Omega_res(freq, l=l, m=m)
-
-    def locate(A, sumK):
-        y = np.where(sumK >= nmin, A, -np.inf)
-        k = int(np.argmax(y))
-        if k == 0 or k == len(y) - 1 or not np.isfinite(y[k-1]) or not np.isfinite(y[k+1]):
-            return np.nan
-        a, b, c = y[k-1:k+2]
-        den = a - 2*b + c
-        return omega_grid[k] + (0.5*(a - c)/den*(omega_grid[1] - omega_grid[0]) if den != 0 else 0.)
-
     kern = make_kernel(omega_grid, w=w)
-    A_deb, A, S, sumK = asymmetry_binned(Om, s, kern)
-    w_hat = locate(A_deb, sumK)
 
-    w_err, A_lo, A_hi = np.nan, np.full_like(A_deb, np.nan), np.full_like(A_deb, np.nan)
+    def one(weights=None):
+        A, S, sumK = asymmetry_binned(Om, s, kern, weights=weights)
+        ok, fb = _search_mask(window, omega_grid, sumK, nmin)
+        return eta*A, eta*S, sumK, locate_peak(eta*A, omega_grid, ok, fallback=fb)
+
+    A, S, sumK, w_hat = one()
+    w_err, A_lo, A_hi = np.nan, np.full_like(A, np.nan), np.full_like(A, np.nan)
     if N_bootstrap > 0:
         rng = rng or np.random.default_rng()
         A_boot, w_boot = np.empty((N_bootstrap, len(omega_grid))), np.empty(N_bootstrap)
         for k in range(N_bootstrap):
-            Ab, _, _, sKb = asymmetry_binned(Om, s, kern,
-                                             weights=rng.poisson(1., len(s)).astype(float))
-            A_boot[k], w_boot[k] = Ab, locate(Ab, sKb)
+            A_boot[k], _, _, w_boot[k] = one(rng.poisson(1., len(s)).astype(float))
         A_lo, A_hi = np.nanpercentile(A_boot, [16, 84], axis=0)
         w_err = 0.5*np.subtract(*np.nanpercentile(w_boot, [84, 16]))
-    return w_hat, w_err, A_deb, A_lo, A_hi, S, sumK
+    return w_hat, w_err, A, A_lo, A_hi, S, sumK
 
-'''Function to calculate NFW scale radius given masses at two radii'''
-from scipy.optimize import brentq
 
-def nfw_menc(a, r):
-    return np.log1p(r/a) - r/(a + r)          # M(<r) / (4 pi rho0 a^3)
+DEFAULT_WINDOW = {0: (24., 38.), 1: (22., 39.), 2: 'stars'}      # search window for each radial index l
 
-def calc_NFW_params(M_inner, M_outer, r_inner=8.2, r_outer=15., a_lo=0.1, a_hi=1e4):
-    target = M_outer / M_inner
-    f = lambda la: nfw_menc(np.exp(la), r_outer) / nfw_menc(np.exp(la), r_inner) - target
-    if not (f(np.log(a_lo)) < 0 < f(np.log(a_hi))):      # ratio increases with a
+def find_peaks(ang, freq, phi, kern, l=(0, 1), eta=None, m=2, omega_grid=OMEGA_GRID, masks=None, windows=None,
+               N_bootstrap=100, nmin=100, min_ok=0.8, seed=None, rng=None, return_boot=False):
+    """Peak positions of A(omega) for several resonance samples, with a joint bootstrap.
+
+    l          radial index of each sample, e.g. (0, 0, 1, 1, 2, 0)
+    eta        sign for each sample (default +1 for all); -1 for corotation at high L_z
+    masks      list (same length as l) of boolean arrays selecting the stars of each sample (None = all stars)
+    windows    list of search windows, each (lo, hi), None or 'stars'; default DEFAULT_WINDOW[l]
+    min_ok     a sample whose peak is found in fewer than this fraction of resamples is returned as NaN
+    seed       seed of the bootstrap. Use the SAME seed in every potential: resample j then picks the same
+               stars everywhere, which is what the response-surface fit needs. A star that belongs to two
+               samples gets the same weight in both.
+
+    Returns peaks (n,), peak_err (n,) [robust bootstrap sd], cov (n, n) [bootstrap covariance],
+    and, if return_boot, the peaks of every resample, shape (N_bootstrap, n).
+    """
+    if len(omega_grid) != kern['Kmat'].shape[0]:
+        raise ValueError('kern was built on a different omega_grid')
+    l = np.atleast_1d(l); nl = len(l)
+    eta = np.ones(nl) if eta is None else np.atleast_1d(eta)
+    masks = [None]*nl if masks is None else masks
+    windows = [DEFAULT_WINDOW.get(int(li)) for li in l] if windows is None else windows
+
+    sel = [np.ones(len(phi), bool) if mk is None else np.asarray(mk, bool) for mk in masks]
+    S  = [score(ang[s], phi[s], li, m=m) for li, s in zip(l, sel)]
+    Om = [Omega_res(freq[s], l=li, m=m) for li, s in zip(l, sel)]
+
+    def all_peaks(weights=None):
+        out = np.full(nl, np.nan)
+        for k in range(nl):
+            A, _, sK = asymmetry_binned(Om[k], S[k], kern, weights=None if weights is None else weights[sel[k]])
+            ok, fb = _search_mask(windows[k], omega_grid, sK, nmin)
+            out[k] = locate_peak(eta[k]*A, omega_grid, ok, fallback=fb)
+        return out
+
+    peaks = all_peaks()
+    peak_err, cov, boot = np.full(nl, np.nan), np.full((nl, nl), np.nan), np.full((N_bootstrap, nl), np.nan)
+    if N_bootstrap > 0:
+        rng = np.random.default_rng(seed) if rng is None else rng
+        boot = np.array([all_peaks(rng.poisson(1., len(phi)).astype(float)) for _ in range(N_bootstrap)])
+        good = np.isfinite(peaks) & (np.isfinite(boot).mean(0) >= min_ok)
+        peaks[~good] = np.nan
+        for k in np.flatnonzero(good):
+            bk = boot[np.isfinite(boot[:, k]), k]
+            peak_err[k] = 0.5*np.subtract(*np.percentile(bk, [84, 16]))
+        for a_ in np.flatnonzero(good):                     # pairwise covariance over resamples finding both
+            for b_ in np.flatnonzero(good):
+                okab = np.isfinite(boot[:, a_]) & np.isfinite(boot[:, b_])
+                cov[a_, b_] = np.cov(boot[okab, a_], boot[okab, b_])[0, 1]
+    return (peaks, peak_err, cov, boot) if return_boot else (peaks, peak_err, cov)
+
+
+"""Potential: fixed baryons + truncated NFW halo"""
+
+def _vc2(pot, R):
+    R = np.atleast_1d(np.asarray(R, float))
+    return -R * pot.force(np.column_stack([R, 0*R, 0*R]))[:, 0]
+
+def _halo(rho0, a, x_trunc, R_outer=20.):
+    """Spherical NFW x exp[-(r/r_t)^2] with r_t = R_outer / x_trunc (x_trunc = 0: no truncation)."""
+    kw = dict(type='Spheroid', densityNorm=rho0, alpha=1, beta=3, gamma=1, scaleRadius=a)
+    if x_trunc > 1e-3:
+        kw.update(outerCutoffRadius=R_outer/x_trunc, cutoffStrength=2)
+    return agama.Potential(type='Multipole', density=agama.Density(**kw), lmax=0, gridSizeR=40, rmin=0.01, rmax=1000)
+
+LOG_R2_RANGE = (np.log(0.5), np.log(2000.))     # ln of the Einasto r_-2 in kpc
+
+def _einasto(rho2, r2, alpha):
+    """Spherical Einasto halo, rho = rho2 exp{-(2/alpha) [(r/r2)^alpha - 1]} (rho2 = density at r2 = r_-2)."""
+    dens = agama.Density(type='Spheroid', densityNorm=rho2*np.exp(2./alpha), gamma=0, beta=0, alpha=1, scaleRadius=1.,
+                         outerCutoffRadius=r2*(alpha/2.)**(1./alpha), cutoffStrength=alpha)
+    return agama.Potential(type='Multipole', density=dens, lmax=0, gridSizeR=60, rmin=0.003, rmax=3000)
+
+def _einasto_mratio(lr2, alpha, R_sun, R_outer):
+    """M(<R_outer) / M(<R_sun) of an Einasto halo with ln r_-2 = lr2 (analytic)."""
+    s = lambda R: (2./alpha)*(R/np.exp(lr2))**alpha
+    return gammainc(3./alpha, s(R_outer))/gammainc(3./alpha, s(R_sun))
+
+def _einasto_r2(target, alpha, R_sun, R_outer):
+    """ln r_-2 giving the mass ratio `target` between R_outer and R_sun, or None if there is none in range."""
+    f = lambda lr2: _einasto_mratio(lr2, alpha, R_sun, R_outer) - target
+    lo, hi = f(LOG_R2_RANGE[0]), f(LOG_R2_RANGE[1])
+    if not (np.isfinite(lo) and np.isfinite(hi)) or lo*hi > 0:
         return None
-    a = np.exp(brentq(f, np.log(a_lo), np.log(a_hi), xtol=1e-10))
-    rho0 = M_inner / (4*np.pi*a**3 * nfw_menc(a, r_inner))
-    return rho0, a
+    return brentq(f, *LOG_R2_RANGE, xtol=1e-6)
 
-def make_pot(vcirc_sun, Delta_vcirc, pot_axi_baryon, R_sun=8.277, R_outer=15.):
-    """Fixed baryons + NFW halo matching v_c(R_sun) and v_c(R_outer). None if no NFW solution."""
-    vcirc_outer = vcirc_sun + Delta_vcirc
-    vb = lambda R: np.sqrt(-R * pot_axi_baryon.force(np.array([R, 0., 0.]))[0])
-    vd2_sun, vd2_out = vcirc_sun**2 - vb(R_sun)**2, vcirc_outer**2 - vb(R_outer)**2
-    if vd2_sun <= 0 or vd2_out <= 0:
+LOG_A_RANGE = (-0.3, 2.6)       # log10 of the halo scale radius in kpc: 0.5 to 400 kpc
+
+def make_pot(vcirc_sun, vcirc_outer, pot_axi_baryon, x_trunc=0., R_sun=8.277, R_outer=20., return_halo=False,
+             halo='nfw'):
+    """Fixed baryons + truncated NFW halo matching v_c(R_sun) = vcirc_sun and v_c(R_outer) = vcirc_outer.
+
+    x_trunc = R_outer / r_t, where the halo density is NFW x exp[-(r/r_t)^2]; 0 means no truncation.
+    Returns None if no halo with scale radius 0.5-400 kpc matches both speeds.
+    halo='einasto': the halo is an Einasto profile instead and the third parameter (x_trunc) is log10 of its
+    index alpha; None is returned if no r_-2 between 0.5 and 2000 kpc matches both speeds.
+    NOTE: the second argument is now the circular speed at R_outer = 20 kpc itself, not the difference
+    v_c(15 kpc) - v_c(R_sun) used by the previous version.
+    """
+    if vcirc_outer < 50:
+        raise ValueError('make_pot now takes v_c(R_outer) in km/s as its second argument, not a difference')
+    Rk = np.array([R_sun, R_outer])
+    need = np.array([vcirc_sun, vcirc_outer])**2 - _vc2(pot_axi_baryon, Rk)
+    if (need <= 0).any():
         return None
-    par = calc_NFW_params(R_sun*vd2_sun/agama.G, R_outer*vd2_out/agama.G, r_inner=R_sun, r_outer=R_outer)
-    if par is None:
+    if halo == 'einasto':
+        alpha = 10.**x_trunc
+        lr2 = _einasto_r2(need[1]*R_outer/(need[0]*R_sun), alpha, R_sun, R_outer)
+        if lr2 is None:
+            return None
+        h = _einasto(1., np.exp(lr2), alpha)
+        h = _einasto(need[0]/_vc2(h, R_sun)[0], np.exp(lr2), alpha)
+        pot = agama.Potential(pot_axi_baryon, h)
+        return (pot, h) if return_halo else pot
+    if halo != 'nfw':
+        raise ValueError("halo must be 'nfw' or 'einasto'")
+    ratio = lambda la: (lambda v: v[1]/v[0])(_vc2(_halo(1e7, 10**la, x_trunc, R_outer), Rk)) - need[1]/need[0]
+    try:
+        la = brentq(ratio, *LOG_A_RANGE, xtol=1e-4)
+    except ValueError:
         return None
-    rho0, a = par
-    halo = agama.Potential(type='Spheroid', densityNorm=rho0, alpha=1, beta=3, gamma=1, scaleRadius=a)
-    return agama.Potential(pot_axi_baryon, halo)
+    rho0 = 1e7 * need[0] / _vc2(_halo(1e7, 10**la, x_trunc, R_outer), Rk)[0]
+    halo = _halo(rho0, 10**la, x_trunc, R_outer)
+    pot = agama.Potential(pot_axi_baryon, halo)
+    return (pot, halo) if return_halo else pot
+
+def enclosed_mass(vcirc_outer, pot_axi_baryon, R_outer=20.):
+    """Total mass inside a sphere of radius R_outer. With fixed baryons and a spherical halo this depends only
+    on v_c(R_outer): M = M_baryons(<R_outer) + R_outer [v_c^2 - v_c,baryons^2] / G."""
+    vb2 = _vc2(pot_axi_baryon, R_outer)[0]
+    return pot_axi_baryon.enclosedMass(R_outer) + R_outer*(np.asarray(vcirc_outer, float)**2 - vb2)/agama.G
+
+_ratio_tables = {}
+def halo_exists(vcirc_sun, vcirc_outer, x_trunc, pot_axi_baryon, R_sun=8.277, R_outer=20., halo='nfw'):
+    """Fast test of whether make_pot would find a halo (no potential is built after the first call)."""
+    if halo == 'einasto':
+        key = ('baryons', id(pot_axi_baryon), R_sun, R_outer)
+        if key not in _ratio_tables:
+            _ratio_tables[key] = _vc2(pot_axi_baryon, np.array([R_sun, R_outer]))
+        need = np.array([vcirc_sun, vcirc_outer])**2 - _ratio_tables[key]
+        if (need <= 0).any() or not (-1.5 <= x_trunc <= 0.8):
+            return False
+        return _einasto_r2(need[1]*R_outer/(need[0]*R_sun), 10.**x_trunc, R_sun, R_outer) is not None
+    key = (id(pot_axi_baryon), R_sun, R_outer)
+    if key not in _ratio_tables:
+        xs = np.arange(0., 2.01, 0.05); Rk = np.array([R_sun, R_outer])
+        rr = np.array([[(lambda v: v[1]/v[0])(_vc2(_halo(1e7, 10**la, x, R_outer), Rk)) for la in LOG_A_RANGE] for x in xs])
+        _ratio_tables[key] = (xs, rr, _vc2(pot_axi_baryon, Rk))
+    xs, rr, vb2 = _ratio_tables[key]
+    need = np.array([vcirc_sun, vcirc_outer])**2 - vb2
+    if (need <= 0).any() or not (xs[0] <= x_trunc <= xs[-1]):
+        return False
+    return np.interp(x_trunc, xs, rr[:, 0]) < need[1]/need[0] < np.interp(x_trunc, xs, rr[:, 1])
 
 
-'''Angles and frequencies: Staeckel where accurate, orbit integration elsewhere'''
+'''Angles and frequencies from orbit integration'''
 
-def _orbit_frequencies(t, X, pad=16, Or_lo=3., Or_hi=400.):
-    """Omega_r, Omega_phi (and theta_r, theta_phi at t=0) from sampled orbits X (n_orb, n_t, 6)."""
+def _orbit_frequencies(t, X, sgn=None, pad=16, Or_lo=3., Or_hi=400.):
+    """Omega_r, Omega_phi and theta_r, theta_phi (at t=0) from sampled orbits X (n_orb, n_t, 6).
+
+    sgn  sign of L_z for each orbit (+1 prograde, -1 retrograde). L_z is conserved in an axisymmetric
+         potential, so the azimuth changes monotonically and is unwrapped in that direction. This stays
+         correct for near-radial orbits that pass close to the z axis, where phi jumps by up to ~pi per step.
+    """
+    if sgn is None:
+        sgn = np.sign(X[:, 0, 0]*X[:, 0, 4] - X[:, 0, 1]*X[:, 0, 3])
     r   = np.linalg.norm(X[..., :3], axis=-1)
     az  = np.arctan2(X[..., 1], X[..., 0])
-    ph  = np.concatenate([az[:, :1], az[:, :1] + np.cumsum(np.mod(np.diff(az, axis=1), 2*np.pi), axis=1)], axis=1)
+    daz = np.diff(az, axis=1)
+    daz = np.where(np.asarray(sgn)[:, None] >= 0, np.mod(daz, 2*np.pi), -np.mod(-daz, 2*np.pi))
+    ph  = np.concatenate([az[:, :1], az[:, :1] + np.cumsum(daz, axis=1)], axis=1)
     tt  = t - t[0]
     win = np.sin(np.pi*tt/tt[-1])**2; win /= win.sum()
     tm  = (win*tt).sum()
@@ -113,198 +305,234 @@ def _orbit_frequencies(t, X, pad=16, Or_lo=3., Or_hi=400.):
     k   = np.clip(F.argmax(1), 1, F.shape[1] - 2); i = np.arange(len(k))
     a, b, c = (np.log(F[i, k + d] + 1e-300) for d in (-1, 0, 1))
     Or  = om[k] + np.clip(0.5*(a - c)/(a - 2*b + c), -1, 1)*(om[1] - om[0])
-    thr = np.mod(np.angle(-(win*rr*np.exp(-1j*Or[:, None]*tt[None, :])).sum(1)), 2*np.pi)
+    thr = np.mod(np.angle(-(win*rr*np.exp(-1j*Or[:, None]*tt[None, :])).sum(1)), 2*np.pi)   # 0 at pericentre
     thp = np.mod((win*(ph - Op[:, None]*tt[None, :])).sum(1), 2*np.pi)
     return Or, Op, thr, thp
 
 
-def actions_angles_freqs(xv, pot, Lz_min=150., Jz_max=200., Jr_max=1500., integrate_mask=None,
-                         integrate_angles=False, Tint=10., n_t=2001, batch=1000, verbose=True):
-    """Staeckel actions/angles/frequencies, with orbit-integrated frequencies where Staeckel is inaccurate
-    (outside Lz > Lz_min, Jz < Jz_max, Jr < Jr_max). Returns act, ang, freq, integrated (bool mask)."""
-    act, ang, freq = agama.ActionFinder(pot)(xv, angles=True)
-    accurate = (act[:, 2] > Lz_min) & (act[:, 1] < Jz_max) & (act[:, 0] < Jr_max)
-    integrated = ~accurate if integrate_mask is None else (~accurate & integrate_mask)
-    idx = np.flatnonzero(integrated)
-    if verbose:
-        print(f'{len(idx)} of {len(xv)} stars integrated')
+def angles_freqs(xv, pot, integrate_mask=None, Tint=8., n_t=1401, batch=1000, verbose=False):
+    """Radial and azimuthal angles and frequencies of every star, from orbit integration in pot.
+
+    Each orbit is integrated for Tint (about 8 Gyr) and sampled at n_t times; the frequencies are read from the
+    orbit itself (_orbit_frequencies), so no Staeckel approximation is involved.
+    integrate_mask   optional boolean array: integrate only these stars (the rest are returned as NaN)
+    Returns ang, freq of shape (N, 3) in agama order [r, z, phi]. The vertical angle and frequency are not
+    computed and are NaN.
+    """
+    xv = np.asarray(xv, dtype=float)
+    ang, freq = np.full((len(xv), 3), np.nan), np.full((len(xv), 3), np.nan)
+    idx = np.arange(len(xv)) if integrate_mask is None else np.flatnonzero(integrate_mask)
+    Lz = xv[:, 0]*xv[:, 4] - xv[:, 1]*xv[:, 3]
     for k0 in range(0, len(idx), batch):
         sl = idx[k0:k0 + batch]
         res = agama.orbit(potential=pot, ic=xv[sl], time=Tint, trajsize=n_t, verbose=False)
         t, X = res[0][0], np.stack([q[1] for q in res])
-        Or, Op, thr, thp = _orbit_frequencies(t, X)
-        freq[sl, 0], freq[sl, 2] = Or, Op
-        if integrate_angles:
-            ang[sl, 0], ang[sl, 2] = thr, thp
+        freq[sl, 0], freq[sl, 2], ang[sl, 0], ang[sl, 2] = _orbit_frequencies(t, X, sgn=np.sign(Lz[sl]))
+        if verbose:
+            print(f'{min(k0 + batch, len(idx))} of {len(idx)} orbits integrated', flush=True)
+    return ang, freq
+
+
+def actions_angles_freqs(xv, pot, integrate_mask=None, Tint=8., n_t=1401, batch=1000, verbose=True):
+    """Actions from the Staeckel approximation (only for selecting samples, e.g. cuts in J_z or J_r) together
+    with the orbit-integrated angles and frequencies of angles_freqs().
+
+    Returns act, ang, freq (agama order [r, z, phi]) and a boolean array marking the stars that were integrated
+    (all of them unless integrate_mask is given).
+    """
+    act = agama.ActionFinder(pot)(np.asarray(xv, dtype=float))
+    ang, freq = angles_freqs(xv, pot, integrate_mask=integrate_mask, Tint=Tint, n_t=n_t, batch=batch)
+    integrated = np.ones(len(act), bool) if integrate_mask is None else np.asarray(integrate_mask, bool)
+    if verbose:
+        print(f'{integrated.sum()} of {len(act)} stars integrated')
     return act, ang, freq, integrated
 
 
-OMEGA_GRID = np.arange(12, 45.001, 0.05)      # default omega grid: low enough for OLR peaks far below the CR
+"""Peaks over a set of potentials, response surfaces, likelihood and sampling"""
+
+def sobol_design(n, lo, hi, pot_axi_baryon, seed=0, **pot_kwargs):
+    """n potentials spread through the box lo..hi in (v_c(R_sun), v_c(R_outer), x_trunc) with a Sobol sequence,
+    discarding combinations for which no halo exists. Returns theta of shape (n, 3).
+    For the Einasto family pass halo='einasto'; the third parameter is then log10(alpha)."""
+    from scipy.stats import qmc
+    lo, hi = np.asarray(lo, float), np.asarray(hi, float)
+    eng, out = qmc.Sobol(3, seed=seed), []
+    while len(out) < n:
+        th = lo + (hi - lo)*eng.random(1)[0]
+        if halo_exists(th[0], th[1], th[2], pot_axi_baryon, **pot_kwargs):
+            out.append(th)
+    return np.array(out)
 
 
-def find_gap(ang, freq, phi, kern, m=2, omega_grid=OMEGA_GRID,
-             w=1.0, N_bootstrap=100, nmin=100, olr_window=10.0, min_ok=0.8, rng=None):
-    """Gap = omega_peak(OLR) - omega_peak(CR) and its joint bootstrap uncertainty.
-
-    kern        from make_kernel(omega_grid): must be built on the SAME omega_grid
-    olr_window  the OLR peak is searched only within +-olr_window of the CR peak
-    min_ok      if fewer than this fraction of bootstrap resamples find both peaks,
-                the node is unreliable and everything is returned as NaN
-
-    Returns (gap, gap_err, w_CR, w_CR_err, w_OLR, w_OLR_err).
-    """
-    if len(omega_grid) != kern['Kmat'].shape[0]:
-        raise ValueError('kern was built on a different omega_grid')
-
-    def locate(A, sumK, centre=None, half=None):
-        ok = sumK >= nmin
-        if centre is not None:
-            if not np.isfinite(centre):
-                return np.nan
-            ok &= np.abs(omega_grid - centre) <= half
-        y = np.where(ok, A, -np.inf)
-        k = int(np.argmax(y))
-        if k == 0 or k == len(y) - 1 or not np.isfinite(y[k-1]) or not np.isfinite(y[k+1]):
-            return np.nan                                   # edge of grid or of the window
-        a, b, c = y[k-1:k+2]
-        den = a - 2*b + c
-        return omega_grid[k] + (0.5*(a - c)/den*(omega_grid[1] - omega_grid[0]) if den != 0 else 0.)
-
-    S_l  = {l: score(ang, phi, l, m=m)   for l in (0, 1)}
-    Om_l = {l: Omega_res(freq, l=l, m=m) for l in (0, 1)}
-
-    def both_peaks(weights=None):
-        A_CR,  _, _, sK_CR  = asymmetry_binned(Om_l[0], S_l[0], kern, weights=weights)
-        A_OLR, _, _, sK_OLR = asymmetry_binned(Om_l[1], S_l[1], kern, weights=weights)
-        w_CR  = locate(A_CR, sK_CR)
-        w_OLR = locate(A_OLR, sK_OLR, centre=w_CR, half=olr_window)
-        return np.array([w_CR, w_OLR])
-
-    nan6 = (np.nan,)*6
-    w_CR, w_OLR = both_peaks()
-    if not (np.isfinite(w_CR) and np.isfinite(w_OLR)):
-        return nan6
-    gap = w_OLR - w_CR
-
-    gap_err = w_CR_err = w_OLR_err = np.nan
-    if N_bootstrap > 0:
-        rng = rng or np.random.default_rng()
-        boot = np.array([both_peaks(rng.poisson(1., len(phi)).astype(float))   # same weights for CR and OLR
-                         for _ in range(N_bootstrap)])
-        ok = np.isfinite(boot).all(1)
-        if ok.mean() < min_ok:
-            return nan6
-        boot = boot[ok]
-        rob = lambda x: 0.5*np.subtract(*np.percentile(x, [84, 16]))
-        w_CR_err, w_OLR_err = rob(boot[:, 0]), rob(boot[:, 1])
-        gap_err = rob(boot[:, 1] - boot[:, 0])
-    return gap, gap_err, w_CR, w_CR_err, w_OLR, w_OLR_err
-
-
-'''Function to evaluate quantities over grid'''
-
-def calc_grid(xv, vcirc_sun_array, Delta_vcirc_array, pot_axi_baryon, N_bootstrap=50,
-              omega_grid=OMEGA_GRID, olr_window=10.0, integrate=True, seed=None, verbose=True):
-    """gap, its error, and the CR peak at every (v_c(R0), Delta) node.
+def calc_peaks(xv, theta, pot_axi_baryon, l=(0, 1), eta=None, masks=None, windows=None, N_bootstrap=300,
+               omega_grid=OMEGA_GRID, seed=1, verbose=True, halo='nfw', **orbit_kwargs):
+    """Peak positions for the full sample and for every bootstrap resample, in each potential of theta.
 
     xv         the FIXED star sample (cut once, e.g. in the fiducial potential)
-    integrate  if True, orbit-integrate stars where Staeckel is inaccurate (J_r >= 1500 etc.)
-    Nodes where the potential is invalid or the peaks are unreliable are NaN; run fill_nan()
-    on the outputs before interpolating.
+    theta      (n_pot, 3) array of (v_c(R_sun), v_c(R_outer), x_trunc), e.g. from sobol_design()
+    halo       'nfw' (third parameter x_trunc) or 'einasto' (third parameter log10 alpha)
+    l, eta, masks, windows   the resonance samples (see find_peaks)
+    orbit_kwargs   passed to angles_freqs (Tint, n_t, batch); every star is orbit-integrated in every potential
+    The same bootstrap resamples (seed) are used in every potential.
 
-    Returns gap, gap_err, w_CR, w_CR_err (arrays of shape (len(vcirc_sun_array), len(Delta_vcirc_array))).
+    Returns peaks of shape (n_pot, n_samples, 1 + N_bootstrap); column 0 is the full sample.
+    Invalid potentials and unreliable peaks are NaN.
     """
-    shape = (len(vcirc_sun_array), len(Delta_vcirc_array))
-    gap, gap_err, w_CR, w_CR_err = (np.full(shape, np.nan) for _ in range(4))
+    theta = np.atleast_2d(theta); nl = len(np.atleast_1d(l))
+    out = np.full((len(theta), nl, 1 + N_bootstrap), np.nan)
     kern = make_kernel(omega_grid, w=1.0)
     phi = np.arctan2(xv[:, 1], xv[:, 0])
-    rng = np.random.default_rng(seed)
-
-    for i, v in enumerate(vcirc_sun_array):
-        for j, d in enumerate(Delta_vcirc_array):
-            pot_ij = make_pot(v, d, pot_axi_baryon=pot_axi_baryon)
-            if pot_ij is None:
-                continue
-            if integrate:
-                _, ang, freq, _ = actions_angles_freqs(xv, pot_ij, verbose=False)
-            else:
-                _, ang, freq = agama.ActionFinder(pot_ij)(xv, angles=True)
-            g, ge, wc, wce, _, _ = find_gap(ang, freq, phi, kern, omega_grid=omega_grid,
-                                            N_bootstrap=N_bootstrap, olr_window=olr_window, rng=rng)
-            gap[i, j], gap_err[i, j], w_CR[i, j], w_CR_err[i, j] = g, ge, wc, wce
+    for i, th in enumerate(theta):
+        pot_i = make_pot(th[0], th[1], pot_axi_baryon, x_trunc=th[2], halo=halo)
+        if pot_i is not None:
+            ang, freq = angles_freqs(xv, pot_i, **orbit_kwargs)
+            pk, _, _, boot = find_peaks(ang, freq, phi, kern, l=l, eta=eta, masks=masks, windows=windows,
+                                        omega_grid=omega_grid, N_bootstrap=N_bootstrap, seed=seed, return_boot=True)
+            out[i, :, 0], out[i, :, 1:] = pk, boot.T
         if verbose:
-            print(f'v_c(R0) = {v:.1f} done; unreliable/invalid nodes so far: {np.isnan(gap[:i+1]).sum()}', flush=True)
-    return gap, gap_err, w_CR, w_CR_err
+            print(f'potential {i+1}/{len(theta)} done: peaks {np.round(out[i, :, 0], 2)}', flush=True)
+    return out
 
 
-def fill_nan(a):
-    """Replace NaN nodes by the median of their finite neighbours (repeat until none are left)."""
-    from scipy.ndimage import generic_filter
-    a = np.array(a, float)
-    for _ in range(max(a.shape)):
-        bad = ~np.isfinite(a)
-        if not bad.any():
-            break
-        f = generic_filter(np.where(bad, np.nan, a), np.nanmedian, size=3, mode='nearest', cval=np.nan)
-        a = np.where(bad, f, a)
-    return a
+def _features(theta, cen, scl):
+    u = (np.atleast_2d(theta) - cen)/scl; n = u.shape[1]
+    return np.array([np.ones(len(u))] + [u[:, i] for i in range(n)]
+                    + [u[:, i]*u[:, j] for i in range(n) for j in range(i, n)]).T
 
+def fit_surfaces(theta, peaks, lo=None, hi=None, ridge=1e-3):
+    """Weighted least-squares quadratic surface in theta for each peak and each bootstrap resample.
 
-def gridded_logL(gap, gap_err, vcirc_sun_array, Delta_vcirc_array, vf, df, delta=0.0):
-    """Fill bad nodes, interpolate gap and ln(sigma) onto the fine grid (vf, df), return log-likelihood."""
-    from scipy.interpolate import RegularGridInterpolator as RGI
-    axes = (vcirc_sun_array, Delta_vcirc_array)
-    g = fill_nan(gap)
-    ls = fill_nan(np.where(gap_err > 0, np.log(gap_err), np.nan))
-    VF, DF = np.meshgrid(vf, df, indexing='ij')
-    pts = np.column_stack([VF.ravel(), DF.ravel()])
-    gap_f = RGI(axes, g)(pts).reshape(VF.shape)
-    sig_f = np.exp(RGI(axes, ls)(pts).reshape(VF.shape))
-    return -0.5*((gap_f - delta)/sig_f)**2 - np.log(sig_f), VF, DF
-
-
-from scipy.interpolate import RegularGridInterpolator as RGI
-def draw_samples(p, vf, df, axes, w_CR, w_CR_err, N_samp=10000, seed=1,
-                 v_lim=None, d_lim=None, check_valid=False, pot_axi_baryon=None):
-    """Draw (v_c(R0), Delta) samples from a gridded posterior and the implied Omega_b.
-
-    p           posterior on the fine grid (vf x df), normalised to sum to 1
-    vf, df      fine-grid axes in v_c(R0) and Delta
-    axes        coarse-grid axes (vcirc_sun_array, Delta_vcirc_array) for w_CR, w_CR_err
-    v_lim/d_lim (min, max) to clip the cell jitter to; defaults to the fine-grid range
-    check_valid if True, drop samples for which make_pot returns None
-
-    Returns v_s, d_s, Omegab_samples.
+    theta (n_pot, 3), peaks (n_pot, n_samples, 1 + N_bootstrap) from calc_peaks().
+    A potential is left out of a peak's fit where the peak is not reliably found there (missing in more than
+    5% of resamples, bootstrap error above max(2.5 x median, 1.5), or a gross outlier in cross-validation).
+    Returns a dict; cv_rms is the rms error of predicting each potential from a fit to the others.
     """
-    rng = np.random.default_rng(seed)
-    VF, DF = np.meshgrid(vf, df, indexing='ij')
+    theta, Y = np.asarray(theta, float), np.asarray(peaks, float)
+    lo = theta.min(0) if lo is None else np.asarray(lo, float)
+    hi = theta.max(0) if hi is None else np.asarray(hi, float)
+    cen, scl = 0.5*(lo + hi), 0.5*(hi - lo)
+    Y0 = np.nan_to_num(Y, nan=0.)
+    sig = np.nanstd(Y[:, :, 1:], axis=2)
+    good = ((np.isfinite(Y[:, :, 1:]).mean(2) > 0.95) & np.isfinite(Y[:, :, 0])
+            & (sig <= np.maximum(2.5*np.nanmedian(sig, 0), 1.5)))
 
-    k = rng.choice(p.size, size=N_samp, p=p.ravel())
-    v_s = VF.ravel()[k] + rng.uniform(-0.5, 0.5, N_samp)*(vf[1] - vf[0])
-    d_s = DF.ravel()[k] + rng.uniform(-0.5, 0.5, N_samp)*(df[1] - df[0])
-    v_s = np.clip(v_s, *(v_lim or (vf[0], vf[-1])))
-    d_s = np.clip(d_s, *(d_lim or (df[0], df[-1])))
+    def solve(rows, i, all_boot=False):
+        A = _features(theta[rows], cen, scl); w = 1/np.maximum(sig[rows, i], 0.15); Aw = A*w[:, None]
+        reg = ridge*np.eye(A.shape[1]); reg[0, 0] = 0
+        y = Y0[rows, i, :] if all_boot else Y0[rows, i, :1]
+        return np.linalg.solve(Aw.T @ Aw + reg, Aw.T @ (y*w[:, None])).T
 
-    if check_valid:
-        ok = np.array([make_pot(v, d, pot_axi_baryon) is not None for v, d in zip(v_s, d_s)])
-        v_s, d_s = v_s[ok], d_s[ok]
+    def cross_validate(k=10):
+        out = np.full(Y.shape[:2], np.nan)
+        for i in range(Y.shape[1]):
+            idx = np.random.default_rng(0).permutation(np.flatnonzero(good[:, i]))
+            for f in range(min(k, len(idx))):
+                te = idx[f::k]; tr = np.setdiff1d(idx, te)
+                out[te, i] = Y0[te, i, 0] - _features(theta[te], cen, scl) @ solve(tr, i)[0]
+        return out
 
-    P = np.column_stack([v_s, d_s])
-    Omegab_samples = RGI(axes, w_CR)(P) + rng.normal(0, RGI(axes, w_CR_err)(P))
-    return v_s, d_s, Omegab_samples
+    for _ in range(3):                                      # reject gross outliers
+        cv = cross_validate()
+        for i in range(Y.shape[1]):
+            r = cv[good[:, i], i]; rob = 1.4826*np.nanmedian(abs(r - np.nanmedian(r)))
+            good[:, i] &= ~(abs(cv[:, i]) > 4*max(rob, 0.05))
+    cv = cross_validate()
+    coef = np.array([solve(np.flatnonzero(good[:, i]), i, all_boot=True) for i in range(Y.shape[1])])
+    cv_rms = np.array([np.sqrt(np.nanmean(cv[good[:, i], i]**2)) for i in range(Y.shape[1])])
+    return dict(coef=coef, cen=cen, scl=scl, lo=lo, hi=hi, good=good, cv_rms=cv_rms, n_used=good.sum(0))
 
-def rotation_curves(v_s, d_s, pot_axi_baryon, R_grid=np.linspace(0, 20, 200)):
-    """v_c(R) and M(<r) for each (v_c(R0), Delta) sample. Invalid potentials are skipped."""
-    xyz = np.column_stack([R_grid, 0*R_grid, 0*R_grid])
+def predict_peaks(surf, theta):
+    """Peak positions at theta from the fitted surfaces: (n_samples, 1 + N_bootstrap); column 0 is the full sample."""
+    return np.einsum('f,ibf->ib', _features(theta, surf['cen'], surf['scl'])[0], surf['coef'])
+
+
+def log_likelihood(theta, surf, use=None, extra_err=None):
+    """log L of equation (10), with sigma_k(theta) the scatter of the bootstrap-replicate surfaces at theta and
+    Omega_b integrated out analytically (flat prior). Returns (log L, Omega_b, error on Omega_b, chi^2):
+    Omega_b here is the best value at this theta and its error at fixed theta.
+
+    extra_err   optional extra error on the peak positions [km/s/kpc], added in quadrature to sigma_k(theta):
+                one number for all peaks, or one per peak in the order of the surfaces (before `use` is applied).
+                For scatter that the bootstrap does not capture, e.g. between realisations of the distance errors."""
+    p = predict_peaks(surf, theta)
+    extra = np.zeros(len(p)) if extra_err is None else np.broadcast_to(np.asarray(extra_err, dtype=float), (len(p),))
+    if use is not None:
+        p, extra = p[np.asarray(use)], extra[np.asarray(use)]
+    om, var = p[:, 0], p[:, 1:].var(1) + extra**2
+    q = (1/var).sum(); mu = (om/var).sum()/q; chi2 = ((om - mu)**2/var).sum()
+    return -0.5*chi2 - 0.5*np.log(var).sum() - 0.5*np.log(q), mu, 1/np.sqrt(q), chi2
+
+
+def sample_posterior(surf, pot_axi_baryon, use=None, vc_prior=(233., 4.), rt_prior='log-uniform', rt_max=1000.,
+                     n_steps=120000, burn=30000, n_start=12, seed=1, R_sun=8.277, R_outer=20.,
+                     halo='nfw', alpha_prior='log-uniform', extra_err=None):
+    """Metropolis sampling of (v_c(R_sun), v_c(R_outer), x_trunc) and Omega_b.
+
+    vc_prior   (mean, sd) Gaussian prior on v_c(R_sun), or None
+    rt_prior   'log-uniform' in r_t between its smallest sampled value and rt_max [kpc], or 'flat-x' (flat in R_outer/r_t)
+    halo='einasto': the third parameter is log10(alpha) and rt_prior is ignored; alpha_prior is 'log-uniform'
+               (flat in log10 alpha) or 'uniform' (flat in alpha)
+    extra_err  extra error on the peak positions, added in quadrature (see log_likelihood)
+    The parameters are confined to the box covered by the potentials (surf['lo'], surf['hi']) and to
+    combinations for which a halo exists.
+    Returns chain of shape (n_steps - burn, 5): v_c(R_sun), v_c(R_outer), x_trunc (or log10 alpha), Omega_b, chi^2,
+    and the best-fitting theta. Convert with r_t = R_outer / x_trunc and enclosed_mass(v_c(R_outer), ...).
+    """
+    lo, hi, scl = surf['lo'].copy(), surf['hi'], surf['scl']
+    if halo == 'nfw' and rt_prior == 'log-uniform':
+        lo[2] = max(lo[2], R_outer/rt_max)
+
+    def lnp(th):
+        if (th < lo).any() or (th > hi).any() or not halo_exists(th[0], th[1], th[2], pot_axi_baryon, R_sun, R_outer, halo):
+            return -np.inf
+        l = log_likelihood(th, surf, use, extra_err)[0]
+        if vc_prior is not None:
+            l -= 0.5*((th[0] - vc_prior[0])/vc_prior[1])**2
+        if halo == 'nfw' and rt_prior == 'log-uniform':
+            l -= np.log(th[2])
+        if halo == 'einasto' and alpha_prior == 'uniform':
+            l += np.log(10.)*th[2]
+        return l
+
+    rng = np.random.default_rng(seed); starts = []
+    while len(starts) < n_start:                            # best of several optimisations from random starts
+        st = lo + (hi - lo)*rng.random(3)
+        if np.isfinite(lnp(st)):
+            f = lambda t: (-lnp(np.clip(t, lo, hi)) if np.isfinite(lnp(np.clip(t, lo, hi))) else 1e6) \
+                          + 1e3*(((t - np.clip(t, lo, hi))/scl)**2).sum()
+            r = minimize(f, st, method='Nelder-Mead', options=dict(xatol=1e-3, fatol=1e-4, maxiter=6000, maxfev=6000))
+            starts.append((r.fun, np.clip(r.x, lo, hi)))
+    best = min(starts, key=lambda o: o[0])[1]
+
+    th, l, ch, L = best.copy(), lnp(best), [], None
+    for it in range(n_steps):
+        if it in (6000, 20000):                             # adapt the proposal to the chain so far
+            L = 2.4/np.sqrt(3)*np.linalg.cholesky(np.cov(np.array(ch)[1500:, :3].T) + 1e-10*np.eye(3))
+        prop = th + (L @ rng.normal(size=3) if L is not None else 0.1*scl*rng.normal(size=3))
+        lp = lnp(prop)
+        if np.log(rng.random()) < lp - l:
+            th, l = prop, lp
+        _, mu, sd, c2 = log_likelihood(th, surf, use, extra_err)
+        ch.append(np.r_[th, mu + sd*rng.normal(), c2])
+    return np.array(ch)[burn:], best
+
+
+def rotation_curves(samples, pot_axi_baryon, R_grid=np.linspace(0.1, 30, 200), n_max=500, seed=2, halo='nfw'):
+    """v_c(R) and M(<r) for posterior samples (rows of (v_c(R_sun), v_c(R_outer), x_trunc, ...)).
+    At most n_max randomly chosen samples are used. Returns vc, menc, keep (indices of the samples used)."""
+    samples = np.atleast_2d(samples)
+    rows = np.sort(np.random.default_rng(seed).choice(len(samples), min(n_max, len(samples)), replace=False))
     vc, menc, keep = [], [], []
-    for n, (v, d) in enumerate(zip(v_s, d_s)):
-        pot_k = make_pot(v, d, pot_axi_baryon)
+    for n in rows:
+        pot_k = make_pot(samples[n, 0], samples[n, 1], pot_axi_baryon, halo=halo,
+                         x_trunc=samples[n, 2] if halo == 'einasto' else max(samples[n, 2], 0.))
         if pot_k is None:
             continue
-        vc.append(np.sqrt(-xyz[:, 0]*pot_k.force(xyz)[:, 0]))
+        vc.append(np.sqrt(_vc2(pot_k, R_grid)))
         menc.append(pot_k.enclosedMass(R_grid))
         keep.append(n)
     return np.array(vc), np.array(menc), np.array(keep)
+
 
 def add_distance_errors(xv, pos_sun, v_sun, frac_err=0.05, rv_err=0., pm_err=0., mirror=True, rng=None):
     """Observe stars from the Sun with errors and return the 'observed' phase-space coordinates.
