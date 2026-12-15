@@ -177,3 +177,7 @@ Vasiliev (2019, MNRAS, 482, 1525) for Agama.
 ## Contact
 
 Adam Dillamore, a.dillamore@surrey.ac.uk
+
+---
+
+*This README was written by Claude (Anthropic), an AI assistant.*
