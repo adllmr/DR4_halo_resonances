@@ -12,8 +12,9 @@ Method (December 2026):
   * Peaks are located at the highest interior local maximum of A (centroid of its top 20%).
   * Potential: fixed axisymmetric baryons + a spherical halo, parametrised by v_c(R_sun), v_c(R_outer = 20 kpc)
     and one shape parameter. Two halo families (keyword halo=...):
-      'nfw'      NFW x exp[-(r/r_t)^2]; shape parameter x = R_outer / r_t (the default; December 2026 fits)
-      'einasto'  rho ~ exp{-(2/alpha) [(r/r_-2)^alpha - 1]}; shape parameter log10(alpha). alpha ~ 0.17 is a
+      'nfw'      NFW x exp[-(r/r_t)^2]; shape parameter x = R_outer / r_t (earlier fits; not used in the paper)
+      'einasto'  (the default, used in the paper)
+                 rho ~ exp{-(2/alpha) [(r/r_-2)^alpha - 1]}; shape parameter log10(alpha). alpha ~ 0.17 is a
                  standard cold-dark-matter halo, alpha ~ 0.25 is indistinguishable from NFW over 8-30 kpc, and
                  alpha ~ 1 gives the steeply declining ('cored Einasto') rotation curves.
   * Fit: peaks are measured in a set of potentials (Sobol design), a quadratic surface in the three parameters
@@ -212,13 +213,14 @@ def _einasto_r2(target, alpha, R_sun, R_outer):
 LOG_A_RANGE = (-0.3, 2.6)       # log10 of the halo scale radius in kpc: 0.5 to 400 kpc
 
 def make_pot(vcirc_sun, vcirc_outer, pot_axi_baryon, x_trunc=0., R_sun=8.277, R_outer=20., return_halo=False,
-             halo='nfw'):
-    """Fixed baryons + truncated NFW halo matching v_c(R_sun) = vcirc_sun and v_c(R_outer) = vcirc_outer.
+             halo='einasto'):
+    """Fixed baryons + spherical halo matching v_c(R_sun) = vcirc_sun and v_c(R_outer) = vcirc_outer.
 
-    x_trunc = R_outer / r_t, where the halo density is NFW x exp[-(r/r_t)^2]; 0 means no truncation.
+    halo='einasto' (the default): Einasto halo; the third parameter (x_trunc) is log10 of its index alpha, so
+    always pass x_trunc (its default of 0 means alpha = 1). None is returned if no r_-2 between 0.5 and
+    2000 kpc matches both speeds.
+    halo='nfw': x_trunc = R_outer / r_t, where the halo density is NFW x exp[-(r/r_t)^2]; 0 means no truncation.
     Returns None if no halo with scale radius 0.5-400 kpc matches both speeds.
-    halo='einasto': the halo is an Einasto profile instead and the third parameter (x_trunc) is log10 of its
-    index alpha; None is returned if no r_-2 between 0.5 and 2000 kpc matches both speeds.
     NOTE: the second argument is now the circular speed at R_outer = 20 kpc itself, not the difference
     v_c(15 kpc) - v_c(R_sun) used by the previous version.
     """
@@ -256,7 +258,7 @@ def enclosed_mass(vcirc_outer, pot_axi_baryon, R_outer=20.):
     return pot_axi_baryon.enclosedMass(R_outer) + R_outer*(np.asarray(vcirc_outer, float)**2 - vb2)/agama.G
 
 _ratio_tables = {}
-def halo_exists(vcirc_sun, vcirc_outer, x_trunc, pot_axi_baryon, R_sun=8.277, R_outer=20., halo='nfw'):
+def halo_exists(vcirc_sun, vcirc_outer, x_trunc, pot_axi_baryon, R_sun=8.277, R_outer=20., halo='einasto'):
     """Fast test of whether make_pot would find a halo (no potential is built after the first call)."""
     if halo == 'einasto':
         key = ('baryons', id(pot_axi_baryon), R_sun, R_outer)
@@ -353,7 +355,7 @@ def actions_angles_freqs(xv, pot, integrate_mask=None, Tint=8., n_t=1401, batch=
 def sobol_design(n, lo, hi, pot_axi_baryon, seed=0, **pot_kwargs):
     """n potentials spread through the box lo..hi in (v_c(R_sun), v_c(R_outer), x_trunc) with a Sobol sequence,
     discarding combinations for which no halo exists. Returns theta of shape (n, 3).
-    For the Einasto family pass halo='einasto'; the third parameter is then log10(alpha)."""
+    The halo family is passed on as halo=... (default 'einasto': the third parameter is log10(alpha))."""
     from scipy.stats import qmc
     lo, hi = np.asarray(lo, float), np.asarray(hi, float)
     eng, out = qmc.Sobol(3, seed=seed), []
@@ -365,12 +367,12 @@ def sobol_design(n, lo, hi, pot_axi_baryon, seed=0, **pot_kwargs):
 
 
 def calc_peaks(xv, theta, pot_axi_baryon, l=(0, 1), eta=None, masks=None, windows=None, N_bootstrap=300,
-               omega_grid=OMEGA_GRID, seed=1, verbose=True, halo='nfw', **orbit_kwargs):
+               omega_grid=OMEGA_GRID, seed=1, verbose=True, halo='einasto', **orbit_kwargs):
     """Peak positions for the full sample and for every bootstrap resample, in each potential of theta.
 
     xv         the FIXED star sample (cut once, e.g. in the fiducial potential)
     theta      (n_pot, 3) array of (v_c(R_sun), v_c(R_outer), x_trunc), e.g. from sobol_design()
-    halo       'nfw' (third parameter x_trunc) or 'einasto' (third parameter log10 alpha)
+    halo       'einasto' (default; third parameter log10 alpha) or 'nfw' (third parameter x_trunc)
     l, eta, masks, windows   the resonance samples (see find_peaks)
     orbit_kwargs   passed to angles_freqs (Tint, n_t, batch); every star is orbit-integrated in every potential
     The same bootstrap resamples (seed) are used in every potential.
@@ -447,7 +449,7 @@ def predict_peaks(surf, theta):
 
 
 def log_likelihood(theta, surf, use=None, extra_err=None):
-    """log L of equation (10), with sigma_k(theta) the scatter of the bootstrap-replicate surfaces at theta and
+    """log L of equation (12) of the paper, with sigma_k(theta) the scatter of the bootstrap-replicate surfaces at theta and
     Omega_b integrated out analytically (flat prior). Returns (log L, Omega_b, error on Omega_b, chi^2):
     Omega_b here is the best value at this theta and its error at fixed theta.
 
@@ -463,14 +465,15 @@ def log_likelihood(theta, surf, use=None, extra_err=None):
     return -0.5*chi2 - 0.5*np.log(var).sum() - 0.5*np.log(q), mu, 1/np.sqrt(q), chi2
 
 
-def sample_posterior(surf, pot_axi_baryon, use=None, vc_prior=(233., 4.), rt_prior='log-uniform', rt_max=1000.,
+def sample_posterior(surf, pot_axi_baryon, use=None, vc_prior=(234., 6.), rt_prior='log-uniform', rt_max=1000.,
                      n_steps=120000, burn=30000, n_start=12, seed=1, R_sun=8.277, R_outer=20.,
-                     halo='nfw', alpha_prior='log-uniform', extra_err=None):
+                     halo='einasto', alpha_prior='log-uniform', extra_err=None):
     """Metropolis sampling of (v_c(R_sun), v_c(R_outer), x_trunc) and Omega_b.
 
-    vc_prior   (mean, sd) Gaussian prior on v_c(R_sun), or None
-    rt_prior   'log-uniform' in r_t between its smallest sampled value and rt_max [kpc], or 'flat-x' (flat in R_outer/r_t)
-    halo='einasto': the third parameter is log10(alpha) and rt_prior is ignored; alpha_prior is 'log-uniform'
+    vc_prior   (mean, sd) Gaussian prior on v_c(R_sun), or None. Default: 234 +- 6 km/s, as for the DR4 fit
+    rt_prior   (halo='nfw' only) 'log-uniform' in r_t between its smallest sampled value and rt_max [kpc], or
+               'flat-x' (flat in R_outer/r_t)
+    halo='einasto' (default): the third parameter is log10(alpha) and rt_prior is ignored; alpha_prior is 'log-uniform'
                (flat in log10 alpha) or 'uniform' (flat in alpha)
     extra_err  extra error on the peak positions, added in quadrature (see log_likelihood)
     The parameters are confined to the box covered by the potentials (surf['lo'], surf['hi']) and to
@@ -517,7 +520,7 @@ def sample_posterior(surf, pot_axi_baryon, use=None, vc_prior=(233., 4.), rt_pri
     return np.array(ch)[burn:], best
 
 
-def rotation_curves(samples, pot_axi_baryon, R_grid=np.linspace(0.1, 30, 200), n_max=500, seed=2, halo='nfw'):
+def rotation_curves(samples, pot_axi_baryon, R_grid=np.linspace(0.1, 30, 200), n_max=500, seed=2, halo='einasto'):
     """v_c(R) and M(<r) for posterior samples (rows of (v_c(R_sun), v_c(R_outer), x_trunc, ...)).
     At most n_max randomly chosen samples are used. Returns vc, menc, keep (indices of the samples used)."""
     samples = np.atleast_2d(samples)
